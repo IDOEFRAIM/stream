@@ -1,0 +1,88 @@
+# Architecture à 5 services : Next.js (UI) ne parle qu'à Express (API), qui
+# seul parle à MongoDB et délègue le travail lourd au worker via Redis/BullMQ.
+# `docker compose up --build` suffit à lancer toute la stack en local.
+
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    ports:
+      - '27017:27017' # exposé pour inspection locale (Compass, mongosh) ; pas requis en prod
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # API : reçoit les requêtes HTTP, lit/écrit Mongo, empile les jobs lourds
+  # dans Redis — ne lance jamais ffmpeg elle-même (voir worker ci-dessous).
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    env_file: ./backend/.env
+    environment:
+      # Surchargé quel que soit le contenu de backend/.env : à l'intérieur du
+      # réseau Docker, les services se joignent par leur nom, jamais par
+      # localhost (localhost, dans ce conteneur, désigne le conteneur lui-même).
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - '5000:5000'
+    volumes:
+      - media_storage:/app/storage # partagé avec le worker : il écrit, l'API sert
+
+  # Worker : même image que l'API (même Dockerfile, ffmpeg inclus), mais ne
+  # sert AUCUNE requête HTTP — uniquement consommateur de la file BullMQ.
+  # Scalable indépendamment : `docker compose up --scale worker=3`.
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    command: node src/worker.js
+    env_file: ./backend/.env
+    environment:
+      REDIS_URL: redis://redis:6379
+      WORKER_CONCURRENCY: 2 # ffmpeg simultanés max par instance de worker
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - media_storage:/app/storage
+
+  # Frontend : ne voit jamais Mongo/Redis, ne parle qu'à `backend` via son
+  # nom de service Docker (résolution DNS interne au réseau compose).
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        API_URL: http://backend:5000/api
+    restart: unless-stopped
+    environment:
+      API_URL: http://backend:5000/api
+    depends_on:
+      - backend
+    ports:
+      - '3000:3000'
+
+volumes:
+  mongo_data:
+  redis_data:
+  media_storage:
